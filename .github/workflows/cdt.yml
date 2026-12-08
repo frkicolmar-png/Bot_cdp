@@ -2,10 +2,10 @@ name: cdt-watch
 
 on:
   schedule:
-    # Horaires en UTC, couvrent heure d'hiver ET d'été.
-    # Le script filtre ensuite selon l'heure de Paris.
-    - cron: "*/15 11-18 * * 0"   # dimanche après-midi, toutes les 15 min
-    - cron: "0 5-21 * * *"       # toutes les heures en journée
+    # Horaires en UTC (Paris = UTC+1 l'hiver, UTC+2 l'été).
+    # Minutes décalées de l'heure pile, où GitHub est saturé.
+    - cron: "7,22,37,52 11-18 * * 0"   # dimanche après-midi, toutes les 15 min
+    - cron: "7 5-21 * * *"       # toutes les heures en journée
     - cron: "55 4,5 * * *"       # ~6h55
     - cron: "30 21,22 * * *"     # 23h30
   workflow_dispatch:
@@ -39,7 +39,6 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Vérification
         env:
-          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           DEBUG: ${{ inputs.debug && '1' || '0' }}
           FULL: ${{ inputs.full && '1' || '0' }}
           CDP_LOGIN: ${{ secrets.CDP_LOGIN }}

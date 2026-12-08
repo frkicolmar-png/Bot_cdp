@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Surveille les cahiers de texte Cahier de Prépa et envoie un joli mail si ça change."""
 import hashlib, html, json, os, re, smtplib
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,30 +18,28 @@ SUBJECTS = {
     "phys": ("Physique-Chimie", "⚛️", "Physique"),
     # "math": ("Mathématiques", "📐", "Maths"),   # à décommenter quand le cdt de maths sera activé
 }
-MAX_FULL = 10  # nb max d'entrées par matière dans le mail "contenu actuel"
+MAX_FULL = 20  # nb max d'entrées par matière dans le mail "contenu actuel"
+# Repère de numérotation des semaines (&n=) : la semaine du 7/12/2026 est la n°15.
+# À mettre à jour à la prochaine année scolaire.
+WEEK_REF, WEEK_REF_N = date(2026, 12, 7), 15
 # Un bloc commençant par un de ces mots marque le début de la partie "À faire"
 HOMEWORK_RE = re.compile(r"\W*(travail (à|a) faire|travail pour|à faire|a faire|devoirs?\b)", re.I)
 
 STATE = Path(__file__).with_name("state.json")
 TZ = ZoneInfo("Europe/Paris")
 DEBUG = os.getenv("DEBUG") == "1"
-FORCE = os.getenv("FORCE") == "1"
 FULL = os.getenv("FULL") == "1"
 
 
-def should_run(now):
-    """Créneaux (heure de Paris) : dim. 13h-19h toutes les 15 min, heure pleine 7h-22h,
-    ~6h55 et 23h30."""
-    m = now.hour * 60 + now.minute
-    if now.weekday() == 6 and 13 * 60 <= m < 19 * 60:
-        return True
-    if 7 <= now.hour <= 22 and now.minute < 15:
-        return True
-    if 6 * 60 + 55 <= m < 7 * 60:
-        return True
-    if 23 * 60 + 30 <= m < 23 * 60 + 45:
-        return True
-    return False
+class AccessError(RuntimeError):
+    """Connexion à Cahier de Prépa impossible ou page inaccessible."""
+
+
+def week_numbers(today):
+    """Numéros de la semaine en cours et de la suivante."""
+    monday = today - timedelta(days=today.weekday())
+    n = WEEK_REF_N + (monday - WEEK_REF).days // 7
+    return [n, n + 1]
 
 
 def login(session):
@@ -59,24 +57,30 @@ def login(session):
     print("Réponse connexion :", r.text[:200].replace("\n", " "))
 
 
-def fetch_entries(session, key):
-    r = session.get(f"{BASE}/cdt?{key}", timeout=30)
-    r.raise_for_status()
-    if DEBUG:
-        Path(f"debug_{key}.html").write_text(r.text, encoding="utf-8")
-    soup = BeautifulSoup(r.text, "html.parser")
-    if "Mauvais paramètre" in soup.get_text():
-        raise RuntimeError(f"Page '{key}' : 'Mauvais paramètre d'accès' (cdt non activé ?)")
+def fetch_entries(session, key, weeks):
     entries = {}
-    for i, art in enumerate(soup.find_all("article")):
-        text = art.get_text("\n", strip=True)
-        text = re.sub(r"[ \t]+", " ", text)
-        text = re.sub(r"\n+", "\n", text)
-        # Clé = titre (date + horaire), stable même si l'ordre des séances change
-        key_id = art.get("id") or (text.split("\n")[0] if text else f"idx{i}")
-        while key_id in entries:
-            key_id += "+"
-        entries[key_id] = (text, str(art))
+    for week in weeks:
+        r = session.get(f"{BASE}/cdt?{key}&n={week}", timeout=30)
+        r.raise_for_status()
+        if DEBUG:
+            Path(f"debug_{key}_{week}.html").write_text(r.text, encoding="utf-8")
+        soup = BeautifulSoup(r.text, "html.parser")
+        page = soup.get_text()
+        if "Veuillez entrer votre identifiant" in page:
+            raise AccessError("le site affiche la page de connexion (identifiants refusés ?)")
+        if "Mauvais paramètre" in page:
+            raise AccessError(f"'Mauvais paramètre d'accès' (cdt '{key}', semaine {week})")
+        for i, art in enumerate(soup.find_all("article")):
+            text = art.get_text("\n", strip=True)
+            text = re.sub(r"[ \t]+", " ", text)
+            text = re.sub(r"\n+", "\n", text)
+            if "Aucun résultat n'a été trouvé" in text:
+                continue
+            # Clé = titre (date + horaire), stable même si l'ordre des séances change
+            key_id = art.get("id") or (text.split("\n")[0] if text else f"s{week}-{i}")
+            while key_id in entries:
+                key_id += "+"
+            entries[key_id] = (text, str(art))
     return entries
 
 
@@ -163,13 +167,25 @@ def send_mail(subject, text, html_body):
         smtp.send_message(msg)
 
 
-def main():
-    now = datetime.now(TZ)
-    if not (FORCE or should_run(now)):
-        print(f"{now:%a %H:%M} : hors créneau, rien à faire.")
+def alert_access(state, error):
+    """Un seul mail d'alerte par panne (l'indicateur est effacé au premier succès)."""
+    print(f"Accès impossible : {error}")
+    if state.get("_alerte"):
         return
+    msg = (f"Le bot n'arrive pas à lire ton cahier de texte : {error}. "
+           "Aucune nouveauté ne sera détectée tant que ce n'est pas réglé.")
+    send_mail("⚠️ Cahier de texte : connexion impossible", msg, f"<p>{html.escape(msg)}</p>")
+    state["_alerte"] = True
+    save_state(state)
 
+
+def save_state(state):
+    STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def main():
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    weeks = week_numbers(datetime.now(TZ).date())
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (cdt-watch perso)"
     if os.getenv("CDP_LOGIN"):
@@ -177,11 +193,12 @@ def main():
 
     updates, dump, current, started = [], [], [], False
     for key, (name, emoji, keyword) in SUBJECTS.items():
-        entries = fetch_entries(session, key)
+        try:
+            entries = fetch_entries(session, key, weeks)
+        except AccessError as e:
+            alert_access(state, e)
+            return
         old = state.get(key)
-        if old and not entries:
-            raise RuntimeError(f"{name} : page vide alors que l'état précédent contenait "
-                               "des entrées (connexion expirée ?). État conservé.")
         new = {k: digest(t) for k, (t, _) in entries.items()}
         known = set((old or {}).values())
         link = f"{BASE}/cdt?{key}"
@@ -197,7 +214,8 @@ def main():
                 updates.append(item)
         if old is None:
             started = True
-        state[key] = new
+        # On garde l'historique : une page momentanément vide ne fait rien réannoncer
+        state[key] = {**(old or {}), **new}
 
     # Agenda : une panne ne doit pas bloquer le mail, elle y est signalée.
     report = None
@@ -224,7 +242,8 @@ def main():
         text, htm = build_mail(updates, "Du nouveau sur ton cahier de texte :" + suffix)
         send_mail(f"📚 Cahier de texte : {len(updates)} mise(s) à jour", text, htm)
 
-    STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
+    state.pop("_alerte", None)
+    save_state(state)
     print(f"OK : {len(updates)} mise(s) à jour détectée(s).")
 
 
