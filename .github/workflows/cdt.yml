@@ -47,6 +47,8 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          GOOGLE_SA_KEY: ${{ secrets.GOOGLE_SA_KEY }}
+          CALENDAR_ID: ${{ secrets.CALENDAR_ID }}
         run: python cdt_watch.py
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.debug }}

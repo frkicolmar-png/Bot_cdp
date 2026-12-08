@@ -9,14 +9,18 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+import agenda
+import rendu
+
 BASE = "https://cahier-de-prepa.fr/pt*-loritz"
 SUBJECTS = {
-    "phys": ("Physique-Chimie", "⚛️"),
-    # "math": ("Mathématiques", "📐"),   # à décommenter quand le cdt de maths sera activé
+    # clé : (nom, emoji, début du titre des événements dans Google Agenda)
+    "phys": ("Physique-Chimie", "⚛️", "Physique"),
+    # "math": ("Mathématiques", "📐", "Maths"),   # à décommenter quand le cdt de maths sera activé
 }
 MAX_FULL = 10  # nb max d'entrées par matière dans le mail "contenu actuel"
-# Une ligne contenant un de ces mots marque le début de la partie "À faire"
-HOMEWORK_RE = re.compile(r"(travail|à faire|a faire|devoir)", re.I)
+# Un bloc commençant par un de ces mots marque le début de la partie "À faire"
+HOMEWORK_RE = re.compile(r"\W*(travail (à|a) faire|travail pour|à faire|a faire|devoirs?\b)", re.I)
 
 STATE = Path(__file__).with_name("state.json")
 TZ = ZoneInfo("Europe/Paris")
@@ -68,7 +72,11 @@ def fetch_entries(session, key):
         text = art.get_text("\n", strip=True)
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\n+", "\n", text)
-        entries[art.get("id") or f"idx{i}"] = text
+        # Clé = titre (date + horaire), stable même si l'ordre des séances change
+        key_id = art.get("id") or (text.split("\n")[0] if text else f"idx{i}")
+        while key_id in entries:
+            key_id += "+"
+        entries[key_id] = (text, str(art))
     return entries
 
 
@@ -76,27 +84,25 @@ def digest(text):
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
 
 
-def make_item(subject, emoji, link, tag, text):
-    """Découpe une entrée en titre / programme / à faire."""
-    lines = [l for l in text.split("\n") if l.strip()]
-    title = lines[0] if lines else "(entrée vide)"
-    rest = lines[1:]
-    content, todo = rest, []
-    for i, l in enumerate(rest):
-        if HOMEWORK_RE.search(l):
-            content, todo = rest[:i], rest[i:]
-            break
-    return {"subject": subject, "emoji": emoji, "link": link, "tag": tag,
-            "title": title, "content": content, "todo": todo}
+def make_item(subject, emoji, keyword, link, tag, entry):
+    """Découpe une entrée en titre / programme / à faire, en gardant la mise en forme."""
+    text, article = entry
+    title = text.split("\n")[0] if text else "(entrée vide)"
+    root = rendu.parse_article(article, link)
+    content, todo = rendu.split_homework(root, HOMEWORK_RE)
+    return {"subject": subject, "emoji": emoji, "keyword": keyword, "link": link, "tag": tag,
+            "title": title,
+            "content": (rendu.to_html(content), rendu.to_text(content)),
+            "todo": (rendu.to_html(todo), rendu.to_text(todo)),
+            "calendar": rendu.to_calendar(content + todo)}
 
 
-def card_html(item, lines, accent):
+def card_html(item, body, accent):
     badge = ""
     if item["tag"]:
         col = "#2e7d32" if item["tag"] == "NOUVEAU" else "#ef6c00"
         badge = (f"<span style='background:{col};color:#fff;font-size:11px;"
                  f"padding:2px 6px;border-radius:4px;margin-right:6px'>{item['tag']}</span>")
-    body = "<br>".join(html.escape(l) for l in lines)
     return (f"<div style='border-left:4px solid {accent};background:#f7f7f9;"
             f"padding:8px 12px;margin:8px 0;border-radius:4px'>"
             f"<div style='font-weight:bold'>{badge}{html.escape(item['title'])}</div>"
@@ -117,25 +123,25 @@ def build_mail(items, intro):
         h.append(f"<h2 style='border-bottom:2px solid #ddd;padding-bottom:4px'>"
                  f"{its[0]['emoji']} {html.escape(sub)}</h2>")
         t.append(f"{its[0]['emoji']} {sub.upper()}")
-        todos = [i for i in its if i["todo"]]
-        progs = [i for i in its if i["content"]]
+        todos = [i for i in its if i["todo"][0]]
+        progs = [i for i in its if i["content"][0]]
         if todos:
             h.append("<h3 style='margin-bottom:0'>📝 À faire</h3>")
             t.append("  📝 À faire")
             for i in todos:
-                h.append(card_html(i, i["todo"], "#d32f2f"))
+                h.append(card_html(i, i["todo"][0], "#d32f2f"))
                 t.append(f"   - {'[' + i['tag'] + '] ' if i['tag'] else ''}{i['title']}")
-                t.extend(f"       {l}" for l in i["todo"])
+                t.extend(f"       {l}" for l in i["todo"][1])
         if progs:
             h.append("<h3 style='margin-bottom:0'>📖 Au programme</h3>")
             t.append("  📖 Au programme")
             for i in progs:
-                h.append(card_html(i, i["content"], "#1976d2"))
+                h.append(card_html(i, i["content"][0], "#1976d2"))
                 t.append(f"   - {'[' + i['tag'] + '] ' if i['tag'] else ''}{i['title']}")
-                t.extend(f"       {l}" for l in i["content"])
+                t.extend(f"       {l}" for l in i["content"][1])
         if not todos and not progs:
             for i in its:
-                h.append(card_html(i, [], "#888"))
+                h.append(card_html(i, "", "#888"))
                 t.append(f"   - {i['title']}")
         h.append(f"<p><a href='{its[0]['link']}'>Ouvrir le cahier de texte</a></p>")
         t.append(f"  {its[0]['link']}")
@@ -169,26 +175,41 @@ def main():
     if os.getenv("CDP_LOGIN"):
         login(session)
 
-    updates, dump, started = [], [], False
-    for key, (name, emoji) in SUBJECTS.items():
+    updates, dump, current, started = [], [], [], False
+    for key, (name, emoji, keyword) in SUBJECTS.items():
         entries = fetch_entries(session, key)
         old = state.get(key)
         if old and not entries:
             raise RuntimeError(f"{name} : page vide alors que l'état précédent contenait "
                                "des entrées (connexion expirée ?). État conservé.")
-        new = {k: digest(t) for k, t in entries.items()}
+        new = {k: digest(t) for k, (t, _) in entries.items()}
+        known = set((old or {}).values())
         link = f"{BASE}/cdt?{key}"
-        for n, (k, t) in enumerate(entries.items()):
+        for n, (k, entry) in enumerate(entries.items()):
+            tag = None
+            if old is not None and new[k] not in known:
+                tag = "MODIFIÉ" if k in old else "NOUVEAU"
+            item = make_item(name, emoji, keyword, link, tag, entry)
             if n < MAX_FULL:
-                dump.append(make_item(name, emoji, link, None, t))
-            if old is not None:
-                if k not in old:
-                    updates.append(make_item(name, emoji, link, "NOUVEAU", t))
-                elif old[k] != new[k]:
-                    updates.append(make_item(name, emoji, link, "MODIFIÉ", t))
+                dump.append(item)
+            current.append(item)
+            if tag:
+                updates.append(item)
         if old is None:
             started = True
         state[key] = new
+
+    # Agenda : une panne ne doit pas bloquer le mail, elle y est signalée.
+    report = None
+    if updates or FULL:
+        try:
+            todo_sync = [dict(i, tag=i["tag"] or "SYNC") for i in current] if FULL else current
+            report = agenda.sync(todo_sync)
+        except Exception as e:
+            report = f"⚠️ Agenda non mis à jour : {e}"
+        if report:
+            print(report)
+    suffix = f" {report}" if report else ""
 
     # Les mails partent AVANT la sauvegarde de l'état : si l'envoi échoue, on réessaie ensuite.
     if started or FULL:
@@ -196,11 +217,11 @@ def main():
                 "Voici le contenu actuel de ton cahier de texte :"
         if not dump:
             intro += " (aucune entrée sur la page pour l'instant)"
-        text, htm = build_mail(dump, intro)
+        text, htm = build_mail(dump, intro + suffix)
         send_mail("📚 Cahier de texte : " + ("surveillance activée" if started else "contenu actuel"),
                   text, htm)
     if updates:
-        text, htm = build_mail(updates, "Du nouveau sur ton cahier de texte :")
+        text, htm = build_mail(updates, "Du nouveau sur ton cahier de texte :" + suffix)
         send_mail(f"📚 Cahier de texte : {len(updates)} mise(s) à jour", text, htm)
 
     STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
