@@ -14,6 +14,10 @@ on:
         description: "Mode debug (sauvegarde le HTML de la page)"
         type: boolean
         default: true
+      full:
+        description: "Envoyer par mail tout le contenu actuel"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,6 +41,7 @@ jobs:
         env:
           FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           DEBUG: ${{ inputs.debug && '1' || '0' }}
+          FULL: ${{ inputs.full && '1' || '0' }}
           CDP_LOGIN: ${{ secrets.CDP_LOGIN }}
           CDP_PASSWORD: ${{ secrets.CDP_PASSWORD }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
