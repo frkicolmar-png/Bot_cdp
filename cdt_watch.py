@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Surveille les cahiers de texte Cahier de Prépa et envoie un joli mail si ça change."""
-import hashlib, html, json, os, re, smtplib
+import hashlib, html, json, os, re, smtplib, time
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -42,26 +42,46 @@ def week_numbers(today):
     return [n, n + 1]
 
 
+def with_retries(action, tries=3, pause=30):
+    """Réessaie en cas de panne passagère du site (erreur 5xx, réseau)."""
+    for n in range(tries):
+        try:
+            return action()
+        except requests.RequestException as e:
+            if n == tries - 1:
+                raise AccessError(f"site injoignable ou en panne ({e})") from e
+            print(f"Tentative {n + 1}/{tries} échouée ({e}), nouvel essai dans {pause * (n + 1)} s.")
+            time.sleep(pause * (n + 1))
+
+
 def login(session):
-    r = session.post(
-        f"{BASE}/ajax.php",
-        data={
-            "connexion": 1,
-            "login": os.environ["CDP_LOGIN"],
-            "motdepasse": os.environ["CDP_PASSWORD"],
-            "autoconnexion": 0,
-        },
-        timeout=30,
-    )
-    r.raise_for_status()
+    def attempt():
+        r = session.post(
+            f"{BASE}/ajax.php",
+            data={
+                "connexion": 1,
+                "login": os.environ["CDP_LOGIN"],
+                "motdepasse": os.environ["CDP_PASSWORD"],
+                "autoconnexion": 0,
+            },
+            timeout=30,
+        )
+        r.raise_for_status()
+        return r
+
+    r = with_retries(attempt)
     print("Réponse connexion :", r.text[:200].replace("\n", " "))
 
 
 def fetch_entries(session, key, weeks):
     entries = {}
     for week in weeks:
-        r = session.get(f"{BASE}/cdt?{key}&n={week}", timeout=30)
-        r.raise_for_status()
+        def attempt():
+            r = session.get(f"{BASE}/cdt?{key}&n={week}", timeout=30)
+            r.raise_for_status()
+            return r
+
+        r = with_retries(attempt)
         if DEBUG:
             Path(f"debug_{key}_{week}.html").write_text(r.text, encoding="utf-8")
         soup = BeautifulSoup(r.text, "html.parser")
@@ -189,7 +209,11 @@ def main():
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (cdt-watch perso)"
     if os.getenv("CDP_LOGIN"):
-        login(session)
+        try:
+            login(session)
+        except AccessError as e:
+            alert_access(state, e)
+            return
 
     updates, dump, current, started = [], [], [], False
     for key, (name, emoji, keyword) in SUBJECTS.items():
