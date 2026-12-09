@@ -186,6 +186,16 @@ def card_html(item, body, accent):
             f"<div style='margin-top:4px;font-size:14px'>{body}</div></div>")
 
 
+BUTTON_COLOR = "#6B2C91"  # violet du bouton (à remplacer par le violet exact de Loritz)
+
+
+def button_html(link):
+    label = "Ouvrir l'agenda" if link.endswith("/agenda") else "Ouvrir le cahier de texte"
+    return (f"<p style='margin:16px 0'><a href='{link}' style='display:inline-block;"
+            f"background:{BUTTON_COLOR};color:#ffffff;text-decoration:none;font-weight:bold;"
+            f"font-size:15px;padding:11px 22px;border-radius:999px'>📅 {label}</a></p>")
+
+
 def build_mail(items, intro):
     """Retourne (texte, html) : par matière, d'abord 'À faire' puis 'Au programme'."""
     h = [f"<div style='font-family:Arial,sans-serif;max-width:600px;color:#222'>"
@@ -220,7 +230,7 @@ def build_mail(items, intro):
             for i in its:
                 h.append(card_html(i, "", "#888"))
                 t.append(f"   - {i['title']}")
-        h.append(f"<p><a href='{its[0]['link']}'>Ouvrir le cahier de texte</a></p>")
+        h.append(button_html(its[0]["link"]))
         t.append(f"  {its[0]['link']}")
         t.append("")
     h.append("</div>")
