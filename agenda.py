@@ -29,8 +29,8 @@ def find_event(events, slot, keyword):
              if e.get("summary", "").strip().lower().startswith(keyword.lower())
              and "dateTime" in e.get("start", {})]
     _, start, end = slot
-    if start is None:
-        return cands[0] if len(cands) == 1 else None
+    if start is None:  # événement sans horaire : le premier de la matière ce jour-là
+        return min(cands, key=lambda e: e["start"]["dateTime"], default=None)
 
     def overlap(e):
         a = datetime.fromisoformat(e["start"]["dateTime"].replace("Z", "+00:00"))

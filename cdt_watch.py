@@ -16,7 +16,9 @@ BASE = "https://cahier-de-prepa.fr/pt*-loritz"
 SUBJECTS = {
     # clé : (nom, emoji, début du titre des événements dans Google Agenda)
     "phys": ("Physique-Chimie", "⚛️", "Physique"),
-    # "math": ("Mathématiques", "📐", "Maths"),   # à décommenter quand le cdt de maths sera activé
+    # Agenda de Cahier de Prépa (cours, devoirs maison, colles...) : le prof de maths y écrit
+    "agenda": ("Mathématiques", "📐", "Maths"),
+    # "math": ("Mathématiques", "📐", "Maths"),   # cdt de maths, à activer quand il existera
 }
 MAX_FULL = 20  # nb max d'entrées par matière dans le mail "contenu actuel"
 # Repère de numérotation des semaines (&n=) : la semaine du 7/12/2026 est la n°15.
@@ -101,6 +103,57 @@ def fetch_entries(session, key, weeks):
             while key_id in entries:
                 key_id += "+"
             entries[key_id] = (text, str(art))
+    return entries
+
+
+MONTHS = {m: i + 1 for i, m in enumerate(
+    "janvier février mars avril mai juin juillet août septembre octobre novembre décembre".split())}
+DAYS = "Lundi Mardi Mercredi Jeudi Vendredi Samedi Dimanche".split()
+SKIP_AGENDA = re.compile(r"vacances|férié", re.I)
+WORK_AGENDA = re.compile(r"devoir|\bdm\b|à rendre|exercice|préparez|travail", re.I)
+
+
+def agenda_months(today):
+    """Mois en cours et suivant, au format ?mois=AAMM de Cahier de Prépa."""
+    nxt = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+    return [f"{d:%y%m}" for d in (today, nxt)]
+
+
+def fetch_agenda(session, key, months):
+    """Événements de l'agenda mis au même format que les séances du cahier de texte :
+    titre 'Vendredi 18/12/2026 : Devoir maison', repérable par agenda.parse_slot()."""
+    entries = {}
+    for month in months:
+        def attempt():
+            r = session.get(f"{BASE}/agenda?mois={month}", timeout=30)
+            r.raise_for_status()
+            return r
+
+        r = with_retries(attempt)
+        if DEBUG:
+            Path(f"debug_{key}_{month}.html").write_text(r.text, encoding="utf-8")
+        soup = BeautifulSoup(r.text, "html.parser")
+        if "Veuillez entrer votre identifiant" in soup.get_text():
+            raise AccessError("le site affiche la page de connexion (identifiants refusés ?)")
+        for art in soup.find_all("article"):
+            when, kind = art.find("h3"), art.find("h4")
+            m = re.search(r"^Le \w+ (\d{1,2})(?:er)? (\S+) (\d{4})",
+                          when.get_text(" ", strip=True)) if when else None
+            if not m or not kind or m[2] not in MONTHS:
+                continue  # événement sur plusieurs jours ("Du ... au ...") ou illisible
+            kind_text = kind.get_text(" ", strip=True)
+            if SKIP_AGENDA.search(kind_text):
+                continue
+            body = "".join(str(x) for x in kind.find_next_siblings())
+            day = date(int(m[3]), MONTHS[m[2]], int(m[1]))
+            title = f"{DAYS[day.weekday()]} {day:%d/%m/%Y} : {kind_text}"
+            marker = "<h5>Travail à faire</h5>" if WORK_AGENDA.search(kind_text + body) else ""
+            html_art = f"<article><h3>{html.escape(title)}</h3>{marker}{body}</article>"
+            text = BeautifulSoup(html_art, "html.parser").get_text("\n", strip=True)
+            key_id = title
+            while key_id in entries:
+                key_id += "+"
+            entries[key_id] = (text, html_art)
     return entries
 
 
@@ -218,14 +271,19 @@ def main():
     updates, dump, current, started = [], [], [], False
     for key, (name, emoji, keyword) in SUBJECTS.items():
         try:
-            entries = fetch_entries(session, key, weeks)
+            if key == "agenda":
+                entries = fetch_agenda(session, key, agenda_months(datetime.now(TZ).date()))
+            else:
+                entries = fetch_entries(session, key, weeks)
         except AccessError as e:
             alert_access(state, e)
             return
         old = state.get(key)
+        if old is None and key == "agenda":
+            old = {}  # première activation : ce que le prof a déjà écrit compte comme nouveau
         new = {k: digest(t) for k, (t, _) in entries.items()}
         known = set((old or {}).values())
-        link = f"{BASE}/cdt?{key}"
+        link = f"{BASE}/agenda" if key == "agenda" else f"{BASE}/cdt?{key}"
         for n, (k, entry) in enumerate(entries.items()):
             tag = None
             if old is not None and new[k] not in known:
