@@ -186,7 +186,7 @@ def card_html(item, body, accent):
             f"<div style='margin-top:4px;font-size:14px'>{body}</div></div>")
 
 
-BUTTON_COLOR = "#6B2C91"  # violet du bouton (à remplacer par le violet exact de Loritz)
+BUTTON_COLOR = "#603284"  # violet de Loritz (violetP de monstyle.sty)
 
 
 def button_html(link):
