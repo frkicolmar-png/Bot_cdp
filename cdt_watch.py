@@ -16,8 +16,9 @@ BASE = "https://cahier-de-prepa.fr/pt*-loritz"
 SUBJECTS = {
     # clé : (nom, emoji, début du titre des événements dans Google Agenda)
     "phys": ("Physique-Chimie", "⚛️", "Physique"),
-    # Agenda de Cahier de Prépa (cours, devoirs maison, colles...) : le prof de maths y écrit
-    "agenda": ("Mathématiques", "📐", "Maths"),
+    # Agenda de Cahier de Prépa (cours, devoirs maison, colles...) : les profs de maths et de SII
+    # y écrivent ; la matière de chaque événement est détectée dans fetch_agenda().
+    "agenda": ("Agenda", "📅", None),
     # "math": ("Mathématiques", "📐", "Maths"),   # cdt de maths, à activer quand il existera
 }
 MAX_FULL = 20  # nb max d'entrées par matière dans le mail "contenu actuel"
@@ -109,8 +110,25 @@ def fetch_entries(session, key, weeks):
 MONTHS = {m: i + 1 for i, m in enumerate(
     "janvier février mars avril mai juin juillet août septembre octobre novembre décembre".split())}
 DAYS = "Lundi Mardi Mercredi Jeudi Vendredi Samedi Dimanche".split()
+# Matières de l'agenda : (nom, emoji, mot-clé du titre des événements Google Agenda)
+AGENDA_SUBJECTS = {
+    "maths": ("Mathématiques", "📐", "Maths"),
+    "sii": ("Sciences de l'ingénieur", "⚙️", "SII"),
+}
+AGENDA_DETECT = [("sii", re.compile(r"ing[ée]nieur|industrielles?|\bSII\b|\bSI\b", re.I)),
+                 ("maths", re.compile(r"math", re.I))]
+AGENDA_DEFAULT = "maths"  # événement sans matière reconnaissable (ex. « Devoir maison »)
 SKIP_AGENDA = re.compile(r"vacances|férié", re.I)
 WORK_AGENDA = re.compile(r"devoir|\bdm\b|à rendre|exercice|préparez|travail", re.I)
+
+
+def agenda_subject(kind_text, body_text):
+    """Matière d'un événement : d'abord son titre, puis son contenu, sinon la matière par défaut."""
+    for text in (kind_text, body_text):
+        for subject, regex in AGENDA_DETECT:
+            if regex.search(text):
+                return subject
+    return AGENDA_DEFAULT
 
 
 def agenda_months(today):
@@ -153,7 +171,8 @@ def fetch_agenda(session, key, months):
             key_id = title
             while key_id in entries:
                 key_id += "+"
-            entries[key_id] = (text, html_art)
+            entries[key_id] = (text, html_art,
+                               agenda_subject(kind_text, BeautifulSoup(body, "html.parser").get_text(" ")))
     return entries
 
 
@@ -163,7 +182,7 @@ def digest(text):
 
 def make_item(subject, emoji, keyword, link, tag, entry):
     """Découpe une entrée en titre / programme / à faire, en gardant la mise en forme."""
-    text, article = entry
+    text, article = entry[0], entry[1]
     title = text.split("\n")[0] if text else "(entrée vide)"
     root = rendu.parse_article(article, link)
     content, todo = rendu.split_homework(root, HOMEWORK_RE)
@@ -291,13 +310,15 @@ def main():
         old = state.get(key)
         if old is None and key == "agenda":
             old = {}  # première activation : ce que le prof a déjà écrit compte comme nouveau
-        new = {k: digest(t) for k, (t, _) in entries.items()}
+        new = {k: digest(v[0]) for k, v in entries.items()}
         known = set((old or {}).values())
         link = f"{BASE}/agenda" if key == "agenda" else f"{BASE}/cdt?{key}"
         for n, (k, entry) in enumerate(entries.items()):
             tag = None
             if old is not None and new[k] not in known:
                 tag = "MODIFIÉ" if k in old else "NOUVEAU"
+            if key == "agenda":
+                name, emoji, keyword = AGENDA_SUBJECTS[entry[2]]
             item = make_item(name, emoji, keyword, link, tag, entry)
             if n < MAX_FULL:
                 dump.append(item)

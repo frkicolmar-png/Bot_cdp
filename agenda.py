@@ -23,14 +23,31 @@ def parse_slot(title):
     return day, start, end
 
 
-def find_event(events, slot, keyword):
-    """Événement de la matière ayant le plus grand recouvrement horaire."""
+def kind_of(title):
+    """Nature de la séance d'après son titre : td, tp ou cours."""
+    if re.search(r"travaux dirigés|\bTD\b", title, re.I):
+        return "td"
+    if re.search(r"travaux pratiques|\bTP\b", title, re.I):
+        return "tp"
+    return "cours"
+
+
+def find_event(events, slot, keyword, title=""):
+    """Événement de la matière (mot entier dans son titre : « Maths TD », « TD SII »...)."""
+    word = re.compile(rf"\b{re.escape(keyword)}\b", re.I)
     cands = [e for e in events
-             if e.get("summary", "").strip().lower().startswith(keyword.lower())
-             and "dateTime" in e.get("start", {})]
+             if word.search(e.get("summary", "")) and "dateTime" in e.get("start", {})]
     _, start, end = slot
-    if start is None:  # événement sans horaire : le premier de la matière ce jour-là
-        return min(cands, key=lambda e: e["start"]["dateTime"], default=None)
+    if start is None:
+        # Sans horaire : la séance de même nature (TD, TP, cours), sinon la première du jour.
+        kind = kind_of(title)
+
+        def mismatch(e):
+            summary = e.get("summary", "")
+            own = "td" if re.search(r"\bTD\b", summary) else "tp" if re.search(r"\bTP\b", summary) else "cours"
+            return own != kind
+
+        return min(cands, key=lambda e: (mismatch(e), e["start"]["dateTime"]), default=None)
 
     def overlap(e):
         a = datetime.fromisoformat(e["start"]["dateTime"].replace("Z", "+00:00"))
@@ -78,7 +95,7 @@ def sync(items):
                     "timeMax": (day + timedelta(days=1)).isoformat()})
                 r.raise_for_status()
                 days[day] = r.json().get("items", [])
-            event = find_event(days[day], slot, it["keyword"])
+            event = find_event(days[day], slot, it["keyword"], it["title"])
         if event:
             matched.setdefault(event["id"], (event, []))[1].append(it)
         elif it["tag"]:
