@@ -45,16 +45,27 @@ def week_numbers(today):
     return [n, n + 1]
 
 
-def with_retries(action, tries=3, pause=30):
-    """Réessaie en cas de panne passagère du site (erreur 5xx, réseau)."""
-    for n in range(tries):
+RETRY_PAUSE, RETRY_WINDOW = 300, 1200  # nouvel essai toutes les 5 min, abandon après 20 min
+_first_failure = None
+
+
+def with_retries(action):
+    """Panne du site (erreur 5xx, réseau) : on réessaie toutes les 5 min pendant 20 min,
+    et ce n'est qu'après que l'alerte est envoyée."""
+    global _first_failure
+    while True:
         try:
-            return action()
+            result = action()
+            _first_failure = None
+            return result
         except requests.RequestException as e:
-            if n == tries - 1:
-                raise AccessError(f"site injoignable ou en panne ({e})") from e
-            print(f"Tentative {n + 1}/{tries} échouée ({e}), nouvel essai dans {pause * (n + 1)} s.")
-            time.sleep(pause * (n + 1))
+            now = time.monotonic()
+            _first_failure = _first_failure if _first_failure is not None else now
+            if now - _first_failure + RETRY_PAUSE > RETRY_WINDOW:
+                raise AccessError(f"site injoignable ou en panne depuis "
+                                  f"{int((now - _first_failure) // 60)} min ({e})") from e
+            print(f"Échec ({e}), nouvel essai dans {RETRY_PAUSE // 60} min.", flush=True)
+            time.sleep(RETRY_PAUSE)
 
 
 def login(session):
